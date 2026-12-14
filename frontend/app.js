@@ -25,6 +25,7 @@ const COOLDOWN_MS = 1500;
 
 const history = [];
 const wristXs = [];
+let missedFrames = 0;
 let candidate = "neutral";
 let candidateStart = 0;
 let lastTrigger = 0;
@@ -127,13 +128,14 @@ async function processFrame() {
       drawLandmarks(lms);
 
       if (lms) {
+        missedFrames = 0;
         // Mirrored display: moving hand left on screen increases raw x
         wristXs.push(lms[0].x);
         if (wristXs.length > 15) wristXs.shift();
 
-        if (wristXs.length >= 5 && (now - lastTrigger >= COOLDOWN_MS)) {
+        if (wristXs.length >= 4 && (now - lastTrigger >= COOLDOWN_MS)) {
           const minX = Math.min(...wristXs);
-          if (wristXs[wristXs.length - 1] - minX >= 0.15) {
+          if (wristXs[wristXs.length - 1] - minX >= 0.12) {
             wristXs.length = 0;
             lastTrigger = now;
             gestureNameEl.textContent = "swipe_left";
@@ -180,7 +182,8 @@ async function processFrame() {
           }
         } catch { /* ignore transient fetch errors */ }
       } else {
-        wristXs.length = 0;
+        missedFrames += 1;
+        if (missedFrames > 3) wristXs.length = 0;
         holdProgressEl.style.width = "0%";
       }
     }
