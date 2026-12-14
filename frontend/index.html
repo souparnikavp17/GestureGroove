@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GestureGroove — Gesture-Controlled Spotify</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="dot"></span>
+      <h1>GestureGroove</h1>
+    </div>
+    <a id="login-btn" class="btn btn-spotify" href="/auth/login">Connect Spotify</a>
+  </header>
+
+  <main class="grid">
+    <section class="card camera-card">
+      <div class="video-wrap">
+        <video id="webcam" autoplay playsinline muted></video>
+        <canvas id="overlay"></canvas>
+      </div>
+      <div class="gesture-bar">
+        <div>
+          <span class="label">Gesture:</span>
+          <strong id="gesture-name">neutral</strong>
+          <span id="gesture-conf">(0.00)</span>
+        </div>
+        <div class="progress-track">
+          <div id="hold-progress" class="progress-fill"></div>
+        </div>
+        <div id="status-msg" class="status-msg">Initializing camera & MediaPipe...</div>
+      </div>
+    </section>
+
+    <section class="card player-card">
+      <h2>Now Playing</h2>
+      <div class="now-playing">
+        <img id="album-art" src="" alt="Album art" class="album-art hidden" />
+        <div class="track-meta">
+          <div id="track-title" class="track-title">Not playing</div>
+          <div id="track-artist" class="track-artist">Connect Spotify & play a song</div>
+        </div>
+      </div>
+
+      <div class="controls">
+        <button class="btn" data-action="previous">⏮ Prev</button>
+        <button class="btn btn-primary" data-action="play_pause">⏯ Play / Pause</button>
+        <button class="btn" data-action="next">⏭ Next</button>
+        <button class="btn" data-action="like">♥ Like</button>
+        <button class="btn" data-action="toggle_mute">🔇 Mute</button>
+      </div>
+
+      <div class="legend">
+        <h3>Gesture Guide</h3>
+        <ul>
+          <li><strong>Open Palm</strong> → Play / Pause</li>
+          <li><strong>Thumbs Up</strong> → Like Song</li>
+          <li><strong>Two Fingers</strong> → Next Track</li>
+          <li><strong>Pinch</strong> → Mute / Unmute</li>
+          <li><strong>Swipe Left</strong> → Previous Track</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
