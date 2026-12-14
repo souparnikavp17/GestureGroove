@@ -1,0 +1,8 @@
+{
+  "open_palm": "play_pause",
+  "thumbs_up": "like",
+  "two_fingers": "next",
+  "pinch": "toggle_mute",
+  "swipe_left": "previous",
+  "neutral": "none"
+}
