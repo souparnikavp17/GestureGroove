@@ -1,0 +1,23 @@
+# Python virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Secrets & OAuth tokens
+.env
+.spotify_token_cache.json
+*.token.json
+
+# Collected datasets & trained models (large / local artifacts)
+data_collection/*.csv
+models/*.joblib
+models/*.pkl
+models/*.task
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+.pytest_cache/
