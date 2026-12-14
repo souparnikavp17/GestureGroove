@@ -38,7 +38,7 @@ SCALER_PATH = PROJECT_ROOT / "models" / "scaler.joblib"
 class SwipeDetector:
     """Detects a fast leftwards wrist swipe over the last ~15 frames."""
 
-    def __init__(self, window_size: int = 15, min_delta_x: float = -0.12) -> None:
+    def __init__(self, window_size: int = 15, min_delta_x: float = -0.10) -> None:
         self.wrist_xs: deque[float] = deque(maxlen=window_size)
         self.min_delta_x = min_delta_x
         self._missed_frames = 0
@@ -46,12 +46,12 @@ class SwipeDetector:
     def update(self, wrist_x: float | None) -> bool:
         if wrist_x is None:
             self._missed_frames += 1
-            if self._missed_frames > 3:
+            if self._missed_frames > 4:
                 self.wrist_xs.clear()
             return False
         self._missed_frames = 0
         self.wrist_xs.append(wrist_x)
-        if len(self.wrist_xs) < 4:
+        if len(self.wrist_xs) < 3:
             return False
         # On a mirrored webcam frame, swiping left moves wrist_x from right -> left (negative delta).
         delta_x = self.wrist_xs[-1] - max(self.wrist_xs)
@@ -66,10 +66,10 @@ class GestureDebouncer:
 
     def __init__(
         self,
-        window_size: int = 7,
+        window_size: int = 4,
         confidence_threshold: float = 0.70,
-        hold_seconds: float = 0.4,
-        cooldown_seconds: float = 1.5,
+        hold_seconds: float = 0.25,
+        cooldown_seconds: float = 0.8,
     ) -> None:
         self.history: deque[str] = deque(maxlen=window_size)
         self.confidence_threshold = confidence_threshold

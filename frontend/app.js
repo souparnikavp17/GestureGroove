@@ -18,10 +18,10 @@ const trackTitleEl = document.getElementById("track-title");
 const trackArtistEl = document.getElementById("track-artist");
 
 // Debounce & swipe state
-const WINDOW_SIZE = 7;
+const WINDOW_SIZE = 4;
 const CONF_THRESHOLD = 0.70;
-const HOLD_MS = 400;
-const COOLDOWN_MS = 1500;
+const HOLD_MS = 250;
+const COOLDOWN_MS = 800;
 
 const history = [];
 const wristXs = [];
@@ -31,6 +31,7 @@ let candidateStart = 0;
 let lastTrigger = 0;
 let handLandmarker = null;
 let lastPredictTime = 0;
+let isPredicting = false;
 
 const CONNECTIONS = [
   [0,1],[1,2],[2,3],[3,4],
@@ -117,42 +118,44 @@ async function refreshNowPlaying() {
   } catch { /* ignore */ }
 }
 
-async function processFrame() {
+function processFrame() {
   if (video.readyState >= 2 && handLandmarker) {
     const now = performance.now();
-    // ~12 FPS inference
-    if (now - lastPredictTime >= 80) {
-      lastPredictTime = now;
-      const result = handLandmarker.detectForVideo(video, now);
-      const lms = result.landmarks?.[0] || null;
-      drawLandmarks(lms);
+    const result = handLandmarker.detectForVideo(video, now);
+    const lms = result.landmarks?.[0] || null;
+    drawLandmarks(lms);
 
-      if (lms) {
-        missedFrames = 0;
-        // Mirrored display: moving hand left on screen increases raw x
-        wristXs.push(lms[0].x);
-        if (wristXs.length > 15) wristXs.shift();
+    if (lms) {
+      missedFrames = 0;
+      // Mirrored display: moving hand left on screen increases raw x
+      wristXs.push(lms[0].x);
+      if (wristXs.length > 15) wristXs.shift();
 
-        if (wristXs.length >= 4 && (now - lastTrigger >= COOLDOWN_MS)) {
-          const minX = Math.min(...wristXs);
-          if (wristXs[wristXs.length - 1] - minX >= 0.12) {
-            wristXs.length = 0;
-            lastTrigger = now;
-            gestureNameEl.textContent = "swipe_left";
-            triggerControl({ gesture: "swipe_left" });
-          }
+      if (wristXs.length >= 3 && (now - lastTrigger >= COOLDOWN_MS)) {
+        const minX = Math.min(...wristXs);
+        if (wristXs[wristXs.length - 1] - minX >= 0.10) {
+          wristXs.length = 0;
+          lastTrigger = now;
+          gestureNameEl.textContent = "swipe_left";
+          triggerControl({ gesture: "swipe_left" });
         }
+      }
 
+      // Throttle /predict calls to ~12 FPS without blocking the render/swipe loop
+      if (!isPredicting && now - lastPredictTime >= 80) {
+        lastPredictTime = now;
+        isPredicting = true;
         const handedness = result.handednesses?.[0]?.[0]?.categoryName || "Right";
         const coords = lms.map(p => [p.x, p.y, p.z]);
-        try {
-          const resp = await fetch("/predict", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ landmarks: coords, handedness }),
-          });
-          if (resp.ok) {
-            const pred = await resp.json();
+        fetch("/predict", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ landmarks: coords, handedness }),
+        })
+          .then(resp => (resp.ok ? resp.json() : null))
+          .then(pred => {
+            if (!pred) return;
+            const t = performance.now();
             const gated = pred.confidence >= CONF_THRESHOLD ? pred.gesture : "neutral";
             history.push(gated);
             if (history.length > WINDOW_SIZE) history.shift();
@@ -161,15 +164,15 @@ async function processFrame() {
             gestureNameEl.textContent = smoothed;
             gestureConfEl.textContent = `(${pred.confidence.toFixed(2)})`;
 
-            if (now - lastTrigger >= COOLDOWN_MS && smoothed !== "neutral") {
+            if (t - lastTrigger >= COOLDOWN_MS && smoothed !== "neutral") {
               if (smoothed !== candidate) {
                 candidate = smoothed;
-                candidateStart = now;
+                candidateStart = t;
               }
-              const elapsed = now - candidateStart;
+              const elapsed = t - candidateStart;
               holdProgressEl.style.width = `${Math.min(100, (elapsed / HOLD_MS) * 100)}%`;
               if (elapsed >= HOLD_MS) {
-                lastTrigger = now;
+                lastTrigger = t;
                 candidate = "neutral";
                 history.length = 0;
                 holdProgressEl.style.width = "0%";
@@ -179,13 +182,16 @@ async function processFrame() {
               candidate = "neutral";
               holdProgressEl.style.width = "0%";
             }
-          }
-        } catch { /* ignore transient fetch errors */ }
-      } else {
-        missedFrames += 1;
-        if (missedFrames > 3) wristXs.length = 0;
-        holdProgressEl.style.width = "0%";
+          })
+          .catch(() => { /* ignore transient fetch errors */ })
+          .finally(() => {
+            isPredicting = false;
+          });
       }
+    } else {
+      missedFrames += 1;
+      if (missedFrames > 4) wristXs.length = 0;
+      holdProgressEl.style.width = "0%";
     }
   }
   requestAnimationFrame(processFrame);
