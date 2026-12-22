@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: gesturegroove
+    runtime: python
+    branch: codex/render-deploy
+    plan: free
+    buildCommand: pip install -r requirements-render.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1 --no-access-log
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.12"
+      - key: SPOTIFY_CLIENT_ID
+        sync: false
+      - key: OPENBLAS_NUM_THREADS
+        value: "1"

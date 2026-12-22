@@ -46,7 +46,7 @@ class SpotifyClient:
     ) -> None:
         self.client_id = client_id
         self.redirect_uri = redirect_uri
-        self.token_cache_path = token_cache_path or Path(".spotify_token_cache.json")
+        self.token_cache_path = token_cache_path
 
         self.access_token: str | None = None
         self.refresh_token: str | None = None
@@ -131,6 +131,8 @@ class SpotifyClient:
         self._save_tokens()
 
     def _save_tokens(self) -> None:
+        if self.token_cache_path is None:
+            return
         self.token_cache_path.write_text(
             json.dumps({
                 "access_token": self.access_token,
@@ -141,7 +143,7 @@ class SpotifyClient:
         )
 
     def _load_tokens(self) -> None:
-        if not self.token_cache_path.exists():
+        if self.token_cache_path is None or not self.token_cache_path.exists():
             return
         try:
             data = json.loads(self.token_cache_path.read_text(encoding="utf-8"))

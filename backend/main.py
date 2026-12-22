@@ -17,7 +17,10 @@ from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Request
+from threading import Lock
+import secrets
+import time
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 import joblib
@@ -63,32 +66,40 @@ def _load_gesture_config() -> dict[str, str]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Load ML model, scaler, gesture config, and SpotifyClient once at startup."""
+    """Load ML model, scaler, gesture config, and session storage once at startup."""
     app.state.classifier = joblib.load(MODELS_DIR / "gesture_model.joblib")
     app.state.scaler = joblib.load(MODELS_DIR / "scaler.joblib")
     app.state.gesture_config = _load_gesture_config()
 
-    client_id = os.getenv("SPOTIFY_CLIENT_ID", "").strip()
-    redirect_uri = os.getenv(
-        "SPOTIFY_BACKEND_REDIRECT_URI", "http://127.0.0.1:8000/auth/callback"
-    ).strip()
-    app.state.spotify = SpotifyClient(
-        client_id=client_id,
-        redirect_uri=redirect_uri,
-        token_cache_path=PROJECT_ROOT / ".spotify_token_cache.json",
-    )
+    app.state.sessions = {}
     yield
+    app.state.sessions.clear()
 
 
 app = FastAPI(title="GestureGroove API", lifespan=lifespan)
+SESSION_TTL = 12 * 3600
+session_lock = Lock()
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+def new_client():
+    origin = os.getenv("RENDER_EXTERNAL_URL") or "http://127.0.0.1:8000"
+    return SpotifyClient(
+        client_id=os.getenv("SPOTIFY_CLIENT_ID", "").strip(),
+        redirect_uri=os.getenv("SPOTIFY_BACKEND_REDIRECT_URI") or origin.rstrip("/") + "/auth/callback",
+    )
+
+
+def session_client(request: Request):
+    with session_lock:
+        entry = app.state.sessions.get(request.cookies.get("gg_session"))
+        if entry and entry[0] > time.monotonic():
+            return entry[1]
+    return new_client()
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 
 @app.post("/predict", response_model=PredictResponse)
@@ -116,7 +127,7 @@ def predict(req: PredictRequest) -> PredictResponse:
 
 
 @app.post("/control")
-def control(req: ControlRequest) -> dict[str, Any]:
+def control(request: Request, req: ControlRequest) -> dict[str, Any]:
     """Execute a Spotify playback/library action."""
     action = req.action
     if not action and req.gesture:
@@ -125,7 +136,7 @@ def control(req: ControlRequest) -> dict[str, Any]:
     if not action or action == "none":
         return {"status": "ignored", "current_track": None}
 
-    spotify: SpotifyClient = app.state.spotify
+    spotify = session_client(request)
     action_map = {
         "play_pause": spotify.play_pause,
         "next": spotify.next,
@@ -148,30 +159,43 @@ def control(req: ControlRequest) -> dict[str, Any]:
 @app.get("/auth/login")
 def auth_login() -> RedirectResponse:
     """Redirect the browser to Spotify's OAuth PKCE authorization page."""
-    spotify: SpotifyClient = app.state.spotify
+    spotify = new_client()
     if not spotify.client_id:
         raise HTTPException(status_code=500, detail="SPOTIFY_CLIENT_ID is not configured.")
-    return RedirectResponse(url=spotify.get_auth_url())
+    response = RedirectResponse(url=spotify.get_auth_url())
+    sid = secrets.token_urlsafe(32)
+    with session_lock:
+        sessions = app.state.sessions
+        now = time.monotonic()
+        while sessions:
+            oldest = next(iter(sessions))
+            if len(sessions) < 1024 and sessions[oldest][0] > now:
+                break
+            del sessions[oldest]
+        sessions[sid] = (now + SESSION_TTL, spotify)
+    response.set_cookie("gg_session", sid, max_age=SESSION_TTL, httponly=True,
+                        secure=spotify.redirect_uri.startswith("https://"), samesite="lax")
+    return response
 
 
 @app.get("/auth/callback")
-def auth_callback(code: str | None = None, state: str | None = None, error: str | None = None):
+def auth_callback(request: Request, code: str | None = None, state: str | None = None, error: str | None = None):
     """Handle Spotify's OAuth callback and redirect back to the frontend."""
     if error:
         raise HTTPException(status_code=400, detail=f"Spotify auth error: {error}")
     if not code or not state:
         raise HTTPException(status_code=400, detail="Missing code or state parameter.")
     try:
-        app.state.spotify.handle_callback(code=code, state=state)
+        session_client(request).handle_callback(code=code, state=state)
     except SpotifyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return RedirectResponse(url="/")
 
 
 @app.get("/now-playing")
-def now_playing() -> dict[str, Any]:
+def now_playing(request: Request) -> dict[str, Any]:
     """Return authentication status and currently playing track."""
-    spotify: SpotifyClient = app.state.spotify
+    spotify = session_client(request)
     if not spotify.is_authenticated():
         return {"authenticated": False, "is_playing": False, "device": None, "track": None}
     try:
