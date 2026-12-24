@@ -35,6 +35,10 @@ class SpotifyError(Exception):
     """Raised for user-facing Spotify API errors (e.g., not logged in, no device)."""
 
 
+class SpotifyUnavailable(SpotifyError):
+    """A temporary upstream failure."""
+
+
 class SpotifyClient:
     """Manages Spotify OAuth 2.0 PKCE tokens and playback control."""
 
@@ -173,13 +177,20 @@ class SpotifyClient:
             headers["Authorization"] = f"Bearer {self.access_token}"
             resp = requests.request(method, url, headers=headers, timeout=10, **kwargs)
 
-        if resp.status_code == 404:
-            raise SpotifyError("No active Spotify device found. Open Spotify and play a track.")
+        if resp.status_code >= 500:
+            raise SpotifyUnavailable("Spotify is temporarily unavailable. Try again shortly.")
+        if resp.status_code == 429:
+            raise SpotifyError("Spotify rate limit reached. Wait before trying again.")
+        if resp.status_code == 401:
+            raise SpotifyError("Session expired. Reconnect Spotify.")
+        if resp.status_code == 404 and path.startswith("/me/player"):
+            if "NO_ACTIVE_DEVICE" in resp.text or "no active device" in resp.text.lower():
+                raise SpotifyError("Open Spotify on this account and start a track, then retry.")
+            raise SpotifyError("Spotify could not find the playback target. Select a player in Spotify.")
         if resp.status_code == 403:
-            raise SpotifyError(
-                "Spotify rejected this action (requires Premium or device does not support it)."
-            )
-        resp.raise_for_status()
+            raise SpotifyError("Spotify denied access. Check Premium, app access and device restrictions.")
+        if resp.status_code >= 400:
+            raise SpotifyError(f"Spotify rejected the request (HTTP {resp.status_code}).")
         return resp
 
     # ------------------------------------------------------------------
@@ -198,11 +209,13 @@ class SpotifyClient:
         return {
             "is_playing": bool(data.get("is_playing", False)),
             "device": {
+                "id": device.get("id"),
+                "is_restricted": device.get("is_restricted", False),
                 "name": device.get("name"),
                 "type": device.get("type"),
                 "volume_percent": device.get("volume_percent"),
                 "supports_volume": device.get("supports_volume", True),
-            },
+            } if device else None,
             "track": {
                 "id": item.get("id"),
                 "uri": item.get("uri"),
@@ -217,13 +230,34 @@ class SpotifyClient:
     def play_pause(self) -> str:
         """Toggle between play and pause."""
         state = self.current_track()
-        if not state.get("device"):
-            raise SpotifyError("No active Spotify device found.")
-        if state["is_playing"]:
-            self._request("PUT", "/me/player/pause")
-            return "paused"
-        self._request("PUT", "/me/player/play")
-        return "playing"
+        device = state["device"]
+        if not device or not device.get("id"):
+            devices = self._request("GET", "/me/player/devices").json().get("devices", [])
+            available = [d for d in devices if d.get("id") and not d.get("is_restricted")]
+            active = next((d for d in available if d.get("is_active")), None)
+            if active:
+                device = active
+            elif not device and len(available) == 1:
+                device = available[0]
+            elif not device:
+                raise SpotifyError("Select a player and start a track in Spotify on the same account.")
+        if device.get("is_restricted"):
+            raise SpotifyError("Choose a controllable device in Spotify.")
+        params = {"device_id": device["id"]} if device.get("id") else {}
+        playing = state["is_playing"]
+        path = "/me/player/pause" if playing else "/me/player/play"
+        try:
+            self._request("PUT", path, params=params)
+        except SpotifyUnavailable:
+            # A gateway error can arrive after the action already succeeded.
+            time.sleep(0.5)
+            latest = self.current_track()
+            if latest["is_playing"] != playing and latest["device"]:
+                return "paused" if playing else "playing"
+            if not latest["device"] or latest["device"].get("id") != device.get("id"):
+                raise
+            self._request("PUT", path, params=params)
+        return "paused" if playing else "playing"
 
     def next(self) -> str:
         """Skip to the next track."""

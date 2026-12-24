@@ -55,3 +55,35 @@ def test_render_sessions(monkeypatch):
         assert client.get("/auth/callback", params={
             "code": "fake", "state": query["state"][0]
         }).status_code == 400
+
+
+def test_device_discovery_and_gateway_recovery(monkeypatch):
+    from unittest.mock import Mock
+    from backend.spotify_client import SpotifyClient
+    import requests
+    monkeypatch.setattr("backend.spotify_client.time.sleep", lambda _: None)
+    spotify = SpotifyClient("test", "test")
+    spotify.access_token = "test"
+    spotify.expires_at = float("inf")
+    responses = [
+        Mock(status_code=204),
+        Mock(status_code=200, json=lambda: {"devices": [{"id": "desktop"}]}),
+        Mock(status_code=502),
+        Mock(status_code=200, json=lambda: {"device": {"id": "desktop"}, "is_playing": True}),
+    ]
+    send = Mock(side_effect=responses)
+    monkeypatch.setattr(requests, "request", send)
+    assert spotify.play_pause() == "playing"
+    assert send.call_args_list[2].kwargs["params"] == {"device_id": "desktop"}
+    assert send.call_count == 4
+
+
+def test_spotify_failure_is_json(monkeypatch):
+    from backend.spotify_client import SpotifyClient, SpotifyUnavailable
+    def unavailable(self):
+        raise SpotifyUnavailable("Spotify unavailable")
+    monkeypatch.setattr(SpotifyClient, "play_pause", unavailable)
+    with TestClient(app) as client:
+        response = client.post("/control", json={"action": "play_pause"})
+        assert response.status_code == 502
+        assert response.json()["detail"] == "Spotify unavailable"

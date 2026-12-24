@@ -72,14 +72,18 @@ function drawLandmarks(landmarks) {
   }
 }
 
+let busy = false;
+let held = null;
 async function triggerControl(payload) {
+  if (busy) return;
+  busy = true;
   try {
     const resp = await fetch("/control", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await resp.json();
+    const data = await resp.json().catch(() => ({detail: "Service unavailable. Try again shortly."}));
     if (!resp.ok) {
       statusMsgEl.textContent = data.detail || "Spotify error";
       return;
@@ -87,16 +91,27 @@ async function triggerControl(payload) {
     statusMsgEl.textContent = `Action: ${data.status}`;
     if (data.current_track) updateNowPlayingUI({ authenticated: true, ...data.current_track });
   } catch (err) {
-    statusMsgEl.textContent = "Backend connection error";
+    statusMsgEl.textContent = "Cannot reach GestureGroove. Check your connection.";
+  } finally {
+    busy = false;
   }
 }
 
 function updateNowPlayingUI(data) {
   if (!data.authenticated) {
     loginBtn.textContent = "Connect Spotify";
+    trackTitleEl.textContent = "Spotify disconnected";
+    trackArtistEl.textContent = "Connect Spotify to control playback";
+    albumArtEl.classList.add("hidden");
     return;
   }
   loginBtn.textContent = "Spotify Connected";
+  if (data.error) {
+    trackTitleEl.textContent = "Playback status unavailable";
+    trackArtistEl.textContent = data.error;
+    albumArtEl.classList.add("hidden");
+    return;
+  }
   if (data.track) {
     trackTitleEl.textContent = data.track.name || "Unknown";
     trackArtistEl.textContent = data.track.artists || "";
@@ -106,7 +121,7 @@ function updateNowPlayingUI(data) {
     }
   } else {
     trackTitleEl.textContent = "No active track";
-    trackArtistEl.textContent = data.error || "Play a song in Spotify";
+    trackArtistEl.textContent = "Open Spotify on the same account and start a track";
     albumArtEl.classList.add("hidden");
   }
 }
@@ -114,8 +129,10 @@ function updateNowPlayingUI(data) {
 async function refreshNowPlaying() {
   try {
     const resp = await fetch("/now-playing");
-    if (resp.ok) updateNowPlayingUI(await resp.json());
-  } catch { /* ignore */ }
+    const data = await resp.json();
+    if (resp.ok) updateNowPlayingUI(data);
+    else statusMsgEl.textContent = data.detail || "Playback status unavailable";
+  } catch { statusMsgEl.textContent = "Could not refresh playback status."; }
 }
 
 function processFrame() {
@@ -164,7 +181,8 @@ function processFrame() {
             gestureNameEl.textContent = smoothed;
             gestureConfEl.textContent = `(${pred.confidence.toFixed(2)})`;
 
-            if (t - lastTrigger >= COOLDOWN_MS && smoothed !== "neutral") {
+            if (smoothed !== held) held = null;
+            if (!held && t - lastTrigger >= COOLDOWN_MS && smoothed !== "neutral") {
               if (smoothed !== candidate) {
                 candidate = smoothed;
                 candidateStart = t;
@@ -176,6 +194,7 @@ function processFrame() {
                 candidate = "neutral";
                 history.length = 0;
                 holdProgressEl.style.width = "0%";
+                held = smoothed;
                 triggerControl({ gesture: smoothed });
               }
             } else {
@@ -190,7 +209,7 @@ function processFrame() {
       }
     } else {
       missedFrames += 1;
-      if (missedFrames > 4) wristXs.length = 0;
+      if (missedFrames > 4) { wristXs.length = 0; held = null; history.length = 0; candidate = "neutral"; }
       holdProgressEl.style.width = "0%";
     }
   }
@@ -202,6 +221,8 @@ async function init() {
     btn.addEventListener("click", () => triggerControl({ action: btn.dataset.action }));
   });
 
+  refreshNowPlaying();
+  setInterval(refreshNowPlaying, 5000);
   const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
   video.srcObject = stream;
   await new Promise(r => (video.onloadedmetadata = r));
@@ -222,8 +243,7 @@ async function init() {
   });
 
   statusMsgEl.textContent = "Ready! Show a gesture to control Spotify.";
-  refreshNowPlaying();
-  setInterval(refreshNowPlaying, 5000);
+
   requestAnimationFrame(processFrame);
 }
 
