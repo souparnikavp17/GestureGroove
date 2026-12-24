@@ -74,9 +74,15 @@ function drawLandmarks(landmarks) {
 
 let busy = false;
 let held = null;
+let failedPose = null;
 async function triggerControl(payload) {
-  if (busy) return;
+  if (busy) {
+    statusMsgEl.textContent = "Waiting for Spotify. Try again when the action finishes.";
+    return;
+  }
   busy = true;
+  let completed = false;
+  statusMsgEl.textContent = "Sending " + (payload.gesture || payload.action) + " to Spotify…";
   try {
     const resp = await fetch("/control", {
       method: "POST",
@@ -88,12 +94,20 @@ async function triggerControl(payload) {
       statusMsgEl.textContent = data.detail || "Spotify error";
       return;
     }
+    completed = true;
     statusMsgEl.textContent = `Action: ${data.status}`;
     if (data.current_track) updateNowPlayingUI({ authenticated: true, ...data.current_track });
   } catch (err) {
     statusMsgEl.textContent = "Cannot reach GestureGroove. Check your connection.";
   } finally {
     busy = false;
+    if (!completed && payload.gesture) {
+      held = null;
+      candidate = "neutral";
+      history.length = 0;
+      failedPose = payload.gesture;
+      lastTrigger = performance.now();
+    }
   }
 }
 
@@ -145,10 +159,11 @@ function processFrame() {
     if (lms) {
       missedFrames = 0;
       // Mirrored display: moving hand left on screen increases raw x
-      wristXs.push(lms[0].x);
+      if (busy) wristXs.length = 0;
+      else wristXs.push(lms[0].x);
       if (wristXs.length > 15) wristXs.shift();
 
-      if (wristXs.length >= 3 && (now - lastTrigger >= COOLDOWN_MS)) {
+      if (!busy && wristXs.length >= 3 && (now - lastTrigger >= COOLDOWN_MS)) {
         const minX = Math.min(...wristXs);
         if (wristXs[wristXs.length - 1] - minX >= 0.10) {
           wristXs.length = 0;
@@ -167,13 +182,18 @@ function processFrame() {
         fetch("/predict", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(5000),
           body: JSON.stringify({ landmarks: coords, handedness }),
         })
-          .then(resp => (resp.ok ? resp.json() : null))
+          .then(resp => {
+            if (!resp.ok) throw new Error("HTTP " + resp.status);
+            return resp.json();
+          })
           .then(pred => {
-            if (!pred) return;
+            if (!pred || missedFrames > 4) return;
             const t = performance.now();
             const gated = pred.confidence >= CONF_THRESHOLD ? pred.gesture : "neutral";
+            if (gated !== failedPose) failedPose = null;
             history.push(gated);
             if (history.length > WINDOW_SIZE) history.shift();
 
@@ -182,7 +202,7 @@ function processFrame() {
             gestureConfEl.textContent = `(${pred.confidence.toFixed(2)})`;
 
             if (smoothed !== held) held = null;
-            if (!held && t - lastTrigger >= COOLDOWN_MS && smoothed !== "neutral") {
+            if (!busy && !held && !failedPose && t - lastTrigger >= COOLDOWN_MS && smoothed !== "neutral") {
               if (smoothed !== candidate) {
                 candidate = smoothed;
                 candidateStart = t;
@@ -202,14 +222,18 @@ function processFrame() {
               holdProgressEl.style.width = "0%";
             }
           })
-          .catch(() => { /* ignore transient fetch errors */ })
+          .catch(() => {
+            gestureNameEl.textContent = "Prediction unavailable — retrying";
+            history.length = 0;
+            candidate = "neutral";
+          })
           .finally(() => {
             isPredicting = false;
           });
       }
     } else {
       missedFrames += 1;
-      if (missedFrames > 4) { wristXs.length = 0; held = null; history.length = 0; candidate = "neutral"; }
+      if (missedFrames > 4) { wristXs.length = 0; failedPose = null; held = null; history.length = 0; candidate = "neutral"; }
       holdProgressEl.style.width = "0%";
     }
   }
@@ -225,23 +249,24 @@ async function init() {
   setInterval(refreshNowPlaying, 5000);
   const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
   video.srcObject = stream;
-  await new Promise(r => (video.onloadedmetadata = r));
+  await video.play();
   canvas.width = video.videoWidth;
   canvas.height = video.videoHeight;
 
   const vision = await FilesetResolver.forVisionTasks(
     "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
   );
-  handLandmarker = await HandLandmarker.createFromOptions(vision, {
+  const createTracker = delegate => HandLandmarker.createFromOptions(vision, {
     baseOptions: {
       modelAssetPath:
         "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
-      delegate: "GPU",
+      delegate,
     },
     runningMode: "VIDEO",
     numHands: 1,
   });
 
+  handLandmarker = await createTracker("GPU").catch(() => createTracker("CPU"));
   statusMsgEl.textContent = "Ready! Show a gesture to control Spotify.";
 
   requestAnimationFrame(processFrame);

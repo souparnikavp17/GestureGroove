@@ -60,7 +60,6 @@ def test_render_sessions(monkeypatch):
 def test_device_discovery_and_gateway_recovery(monkeypatch):
     from unittest.mock import Mock
     from backend.spotify_client import SpotifyClient
-    import requests
     monkeypatch.setattr("backend.spotify_client.time.sleep", lambda _: None)
     spotify = SpotifyClient("test", "test")
     spotify.access_token = "test"
@@ -72,7 +71,7 @@ def test_device_discovery_and_gateway_recovery(monkeypatch):
         Mock(status_code=200, json=lambda: {"device": {"id": "desktop"}, "is_playing": True}),
     ]
     send = Mock(side_effect=responses)
-    monkeypatch.setattr(requests, "request", send)
+    monkeypatch.setattr(spotify, "_send", send)
     assert spotify.play_pause() == "playing"
     assert send.call_args_list[2].kwargs["params"] == {"device_id": "desktop"}
     assert send.call_count == 4
@@ -128,3 +127,27 @@ def test_no_retry_on_changed_device(monkeypatch):
     with pytest.raises(SpotifyError, match="changed devices"):
         client.play_pause()
     assert client._request.call_count == 1
+
+
+def test_gestures_dispatch_to_spotify(monkeypatch):
+    import httpx
+    from backend.spotify_client import SpotifyClient
+    commands = []
+    def send(transport, request):
+        commands.append((request.method, request.url.path.split("/v1")[1]))
+        return httpx.Response(204)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(SpotifyClient, "current_track", lambda self: {
+        "device": {"id": "test", "volume_percent": 42},
+        "track": {"uri": "spotify:track:test", "name": "test"}, "is_playing": True})
+    monkeypatch.setenv("SPOTIFY_CLIENT_ID", "test")
+    with TestClient(app, base_url="https://example.org") as client:
+        client.get("/auth/login", follow_redirects=False)
+        spotify = app.state.sessions[client.cookies["gg_session"]][1]
+        spotify.access_token = "test"
+        spotify.expires_at = float("inf")
+        for gesture in ["open_palm", "pinch", "two_fingers", "thumbs_up", "swipe_left"]:
+            assert client.post("/control", json={"gesture": gesture}).status_code == 200
+    assert commands == [("PUT", "/me/player/pause"), ("PUT", "/me/player/volume"),
+                        ("POST", "/me/player/next"), ("PUT", "/me/library"),
+                        ("POST", "/me/player/previous")]

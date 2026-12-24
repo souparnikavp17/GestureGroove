@@ -19,6 +19,7 @@ import urllib.parse
 from typing import Any
 
 import requests
+import httpx
 
 SPOTIFY_AUTH_URL = "https://accounts.spotify.com/authorize"
 SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
@@ -161,7 +162,18 @@ class SpotifyClient:
     # ------------------------------------------------------------------
     # HTTP helper
     # ------------------------------------------------------------------
-    def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
+    @staticmethod
+    def _send(method, url, **kwargs):
+        if method == "GET":
+            return requests.request(method, url, **kwargs)
+        # Negotiate HTTP/2 for playback commands. Never replay a skip on timeout.
+        try:
+            with httpx.Client(http2=True) as client:
+                return client.request(method, url, **kwargs)
+        except httpx.RequestError as exc:
+            raise SpotifyUnavailable("Spotify did not confirm the command. Check playback.") from exc
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response | httpx.Response:
         if not self.is_authenticated():
             raise SpotifyError("Not logged in to Spotify.")
 
@@ -172,11 +184,11 @@ class SpotifyClient:
         headers["Authorization"] = f"Bearer {self.access_token}"
         url = f"{SPOTIFY_API_BASE}{path}"
 
-        resp = requests.request(method, url, headers=headers, timeout=10, **kwargs)
+        resp = self._send(method, url, headers=headers, timeout=10, **kwargs)
         if resp.status_code == 401 and self.refresh_token:
             self._refresh_access_token()
             headers["Authorization"] = f"Bearer {self.access_token}"
-            resp = requests.request(method, url, headers=headers, timeout=10, **kwargs)
+            resp = self._send(method, url, headers=headers, timeout=10, **kwargs)
 
         if resp.status_code >= 500:
             logging.getLogger(__name__).warning("Spotify %s %s returned %s", method, path, resp.status_code)
