@@ -87,3 +87,44 @@ def test_spotify_failure_is_json(monkeypatch):
         response = client.post("/control", json={"action": "play_pause"})
         assert response.status_code == 502
         assert response.json()["detail"] == "Spotify unavailable"
+
+
+def test_gateway_fallback_uses_active_player(monkeypatch):
+    from unittest.mock import Mock, call
+    from backend.spotify_client import SpotifyClient, SpotifyUnavailable
+    monkeypatch.setattr("backend.spotify_client.time.sleep", lambda _: None)
+    client = SpotifyClient("test", "test")
+    client.current_track = Mock(return_value={"device": {"id": "desktop"}, "is_playing": True})
+    client._request = Mock(side_effect=[SpotifyUnavailable(), None])
+    assert client.play_pause() == "paused"
+    assert client._request.call_args_list == [
+        call("PUT", "/me/player/pause", params={"device_id": "desktop"}),
+        call("PUT", "/me/player/pause"),
+    ]
+
+
+def test_resume_after_two_gateway_failures(monkeypatch):
+    from unittest.mock import Mock, call
+    from backend.spotify_client import SpotifyClient, SpotifyUnavailable
+    monkeypatch.setattr("backend.spotify_client.time.sleep", lambda _: None)
+    client = SpotifyClient("test", "test")
+    client.current_track = Mock(return_value={"device": {"id": "desktop"}, "is_playing": False})
+    client._request = Mock(side_effect=[SpotifyUnavailable(), SpotifyUnavailable(), None])
+    assert client.play_pause() == "playing"
+    assert client._request.call_args == call("PUT", "/me/player",
+                                           json={"device_ids": ["desktop"], "play": True})
+
+
+def test_no_retry_on_changed_device(monkeypatch):
+    import pytest
+    from unittest.mock import Mock
+    from backend.spotify_client import SpotifyClient, SpotifyUnavailable, SpotifyError
+    monkeypatch.setattr("backend.spotify_client.time.sleep", lambda _: None)
+    client = SpotifyClient("test", "test")
+    client.current_track = Mock(side_effect=[
+        {"device": {"id": name}, "is_playing": True} for name in ("desktop", "phone")
+    ])
+    client._request = Mock(side_effect=SpotifyUnavailable())
+    with pytest.raises(SpotifyError, match="changed devices"):
+        client.play_pause()
+    assert client._request.call_count == 1

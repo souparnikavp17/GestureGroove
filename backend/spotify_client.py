@@ -10,6 +10,7 @@ Provides SpotifyClient with:
 
 import base64
 import hashlib
+import logging
 import json
 from pathlib import Path
 import secrets
@@ -178,7 +179,8 @@ class SpotifyClient:
             resp = requests.request(method, url, headers=headers, timeout=10, **kwargs)
 
         if resp.status_code >= 500:
-            raise SpotifyUnavailable("Spotify is temporarily unavailable. Try again shortly.")
+            logging.getLogger(__name__).warning("Spotify %s %s returned %s", method, path, resp.status_code)
+            raise SpotifyUnavailable(f"Spotify returned HTTP {resp.status_code} for {path}.")
         if resp.status_code == 429:
             raise SpotifyError("Spotify rate limit reached. Wait before trying again.")
         if resp.status_code == 401:
@@ -198,7 +200,10 @@ class SpotifyClient:
     # ------------------------------------------------------------------
     def current_track(self) -> dict[str, Any]:
         """Return simplified info about the currently playing track and device."""
-        resp = self._request("GET", "/me/player")
+        try:
+            resp = self._request("GET", "/me/player")
+        except SpotifyUnavailable:
+            resp = self._request("GET", "/me/player/currently-playing")
         if resp.status_code == 204 or not resp.text:
             return {"is_playing": False, "device": None, "track": None}
 
@@ -252,11 +257,26 @@ class SpotifyClient:
             # A gateway error can arrive after the action already succeeded.
             time.sleep(0.5)
             latest = self.current_track()
-            if latest["is_playing"] != playing and latest["device"]:
+            current_id = (latest["device"] or {}).get("id")
+            if current_id and current_id != device.get("id"):
+                raise SpotifyError("Spotify changed devices. Try the control again.")
+            if latest["is_playing"] != playing and (latest["device"] or latest["track"]):
                 return "paused" if playing else "playing"
-            if not latest["device"] or latest["device"].get("id") != device.get("id"):
-                raise
-            self._request("PUT", path, params=params)
+            if not current_id:
+                raise SpotifyError("Select your player in Spotify and start a track, then retry.")
+            # Let Spotify resolve the active player instead of repeating a failed device URL.
+            try:
+                self._request("PUT", path)
+            except SpotifyUnavailable:
+                time.sleep(1)
+                final = self.current_track()
+                if (final["device"] or {}).get("id") != current_id:
+                    raise SpotifyError("Select your player again in Spotify.")
+                if final["is_playing"] == playing:
+                    if playing:
+                        raise
+                    # Resume on the same device via Spotify Connect's transfer endpoint.
+                    self._request("PUT", "/me/player", json={"device_ids": [current_id], "play": True})
         return "paused" if playing else "playing"
 
     def next(self) -> str:
