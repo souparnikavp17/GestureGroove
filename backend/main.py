@@ -150,8 +150,7 @@ def control(request: Request, req: ControlRequest) -> dict[str, Any]:
 
     try:
         status = fn()
-        track_info = spotify.current_track()
-        return {"status": status, "current_track": track_info}
+        return {"status": status, "current_track": spotify.last_track_state}
     except SpotifyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

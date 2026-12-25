@@ -56,6 +56,9 @@ class SpotifyClient:
         self._pending_verifiers: dict[str, str] = {}
         # Remember volume before muting
         self._previous_volume: int = 50
+        # Reuse TCP/TLS connections to Spotify across requests
+        self._http = requests.Session()
+        self.last_track_state: dict[str, Any] | None = None
 
         self._load_tokens()
 
@@ -90,7 +93,7 @@ class SpotifyClient:
         if not code_verifier:
             raise SpotifyError("Invalid or expired OAuth state. Please log in again.")
 
-        resp = requests.post(
+        resp = self._http.post(
             SPOTIFY_TOKEN_URL,
             data={
                 "grant_type": "authorization_code",
@@ -109,7 +112,7 @@ class SpotifyClient:
         if not self.refresh_token:
             raise SpotifyError("Not authenticated with Spotify. Please log in.")
 
-        resp = requests.post(
+        resp = self._http.post(
             SPOTIFY_TOKEN_URL,
             data={
                 "grant_type": "refresh_token",
@@ -167,11 +170,11 @@ class SpotifyClient:
         headers["Authorization"] = f"Bearer {self.access_token}"
         url = f"{SPOTIFY_API_BASE}{path}"
 
-        resp = requests.request(method, url, headers=headers, timeout=10, **kwargs)
+        resp = self._http.request(method, url, headers=headers, timeout=10, **kwargs)
         if resp.status_code == 401 and self.refresh_token:
             self._refresh_access_token()
             headers["Authorization"] = f"Bearer {self.access_token}"
-            resp = requests.request(method, url, headers=headers, timeout=10, **kwargs)
+            resp = self._http.request(method, url, headers=headers, timeout=10, **kwargs)
 
         if resp.status_code == 404:
             raise SpotifyError("No active Spotify device found. Open Spotify and play a track.")
@@ -189,13 +192,15 @@ class SpotifyClient:
         """Return simplified info about the currently playing track and device."""
         resp = self._request("GET", "/me/player")
         if resp.status_code == 204 or not resp.text:
-            return {"is_playing": False, "device": None, "track": None}
+            state = {"is_playing": False, "device": None, "track": None}
+            self.last_track_state = state
+            return state
 
         data = resp.json()
         item = data.get("item") or {}
         device = data.get("device") or {}
         images = (item.get("album") or {}).get("images") or []
-        return {
+        state = {
             "is_playing": bool(data.get("is_playing", False)),
             "device": {
                 "name": device.get("name"),
@@ -213,6 +218,8 @@ class SpotifyClient:
             if item
             else None,
         }
+        self.last_track_state = state
+        return state
 
     def play_pause(self) -> str:
         """Toggle between play and pause."""
@@ -221,17 +228,21 @@ class SpotifyClient:
             raise SpotifyError("No active Spotify device found.")
         if state["is_playing"]:
             self._request("PUT", "/me/player/pause")
+            state["is_playing"] = False
             return "paused"
         self._request("PUT", "/me/player/play")
+        state["is_playing"] = True
         return "playing"
 
     def next(self) -> str:
         """Skip to the next track."""
+        self.last_track_state = None
         self._request("POST", "/me/player/next")
         return "skipped_next"
 
     def previous(self) -> str:
         """Go back to the previous track."""
+        self.last_track_state = None
         self._request("POST", "/me/player/previous")
         return "skipped_previous"
 
@@ -260,8 +271,10 @@ class SpotifyClient:
         if current_vol > 0:
             self._previous_volume = int(current_vol)
             self._request("PUT", "/me/player/volume", params={"volume_percent": 0})
+            device["volume_percent"] = 0
             return "muted"
 
         restore_vol = self._previous_volume if self._previous_volume > 0 else 50
         self._request("PUT", "/me/player/volume", params={"volume_percent": restore_vol})
+        device["volume_percent"] = restore_vol
         return f"unmuted:{restore_vol}"

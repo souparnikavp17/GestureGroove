@@ -1,0 +1,13 @@
+{
+  "best_model": "SVM_RBF",
+  "accuracy": 0.8888,
+  "macro_f1": 0.8825,
+  "classes": [
+    "neutral",
+    "open_palm",
+    "pinch",
+    "thumbs_up",
+    "two_fingers"
+  ],
+  "feature_dim": 63
+}
