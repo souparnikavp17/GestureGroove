@@ -18,10 +18,10 @@ const trackTitleEl = document.getElementById("track-title");
 const trackArtistEl = document.getElementById("track-artist");
 
 // Debounce & swipe state
-const WINDOW_SIZE = 4;
+const WINDOW_SIZE = 3;
 const CONF_THRESHOLD = 0.70;
-const HOLD_MS = 250;
-const COOLDOWN_MS = 800;
+const HOLD_MS = 120;
+const COOLDOWN_MS = 600;
 
 const history = [];
 const wristXs = [];
@@ -30,6 +30,8 @@ let candidate = "neutral";
 let candidateStart = 0;
 let lastTrigger = 0;
 let handLandmarker = null;
+let classifier = null;
+let lastVideoTime = -1;
 let lastPredictTime = 0;
 let isPredicting = false;
 
@@ -72,6 +74,16 @@ function drawLandmarks(landmarks) {
   }
 }
 
+let statusTimer = null;
+
+function showStatusError(msg) {
+  statusMsgEl.textContent = msg;
+  if (statusTimer) clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => {
+    statusMsgEl.textContent = "";
+  }, 4000);
+}
+
 async function triggerControl(payload) {
   try {
     const resp = await fetch("/control", {
@@ -81,13 +93,17 @@ async function triggerControl(payload) {
     });
     const data = await resp.json();
     if (!resp.ok) {
-      statusMsgEl.textContent = data.detail || "Spotify error";
+      showStatusError(data.detail || "Spotify error");
       return;
     }
-    statusMsgEl.textContent = `Action: ${data.status}`;
-    if (data.current_track) updateNowPlayingUI({ authenticated: true, ...data.current_track });
+    statusMsgEl.textContent = "";
+    if (data.current_track) {
+      updateNowPlayingUI({ authenticated: true, ...data.current_track });
+    } else if (data.status && data.status !== "ignored") {
+      setTimeout(refreshNowPlaying, 350);
+    }
   } catch (err) {
-    statusMsgEl.textContent = "Backend connection error";
+    showStatusError("Backend connection error");
   }
 }
 
@@ -118,8 +134,44 @@ async function refreshNowPlaying() {
   } catch { /* ignore */ }
 }
 
+function handlePrediction(pred, t) {
+  if (!pred) return;
+  const gated = pred.confidence >= CONF_THRESHOLD ? pred.gesture : "neutral";
+  history.push(gated);
+  if (history.length > WINDOW_SIZE) history.shift();
+
+  const smoothed = majorityVote(history);
+  gestureNameEl.textContent = smoothed;
+  gestureConfEl.textContent = `(${pred.confidence.toFixed(2)})`;
+
+  if (t - lastTrigger >= COOLDOWN_MS && smoothed !== "neutral") {
+    if (smoothed !== candidate) {
+      candidate = smoothed;
+      candidateStart = t;
+    }
+    const elapsed = t - candidateStart;
+    holdProgressEl.style.width = `${Math.min(100, (elapsed / HOLD_MS) * 100)}%`;
+    if (elapsed >= HOLD_MS) {
+      lastTrigger = t;
+      candidate = "neutral";
+      history.length = 0;
+      holdProgressEl.style.width = "0%";
+      triggerControl({ gesture: smoothed });
+    }
+  } else {
+    candidate = "neutral";
+    holdProgressEl.style.width = "0%";
+  }
+}
+
 function processFrame() {
   if (video.readyState >= 2 && handLandmarker) {
+    if (video.currentTime !== undefined && video.currentTime === lastVideoTime) {
+      requestAnimationFrame(processFrame);
+      return;
+    }
+    if (video.currentTime !== undefined) lastVideoTime = video.currentTime;
+
     const now = performance.now();
     const result = handLandmarker.detectForVideo(video, now);
     const lms = result.landmarks?.[0] || null;
@@ -141,48 +193,23 @@ function processFrame() {
         }
       }
 
-      // Throttle /predict calls to ~12 FPS without blocking the render/swipe loop
-      if (!isPredicting && now - lastPredictTime >= 80) {
+      const handedness = result.handednesses?.[0]?.[0]?.categoryName || "Right";
+      const coords = lms.map(p => [p.x, p.y, p.z]);
+
+      if (classifier) {
+        // Local inference (<0.1ms): no network round-trip to Render
+        handlePrediction(classifier.predict(coords, handedness), now);
+      } else if (!isPredicting && now - lastPredictTime >= 80) {
+        // Fallback to /predict when local classifier isn't loaded
         lastPredictTime = now;
         isPredicting = true;
-        const handedness = result.handednesses?.[0]?.[0]?.categoryName || "Right";
-        const coords = lms.map(p => [p.x, p.y, p.z]);
         fetch("/predict", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ landmarks: coords, handedness }),
         })
           .then(resp => (resp.ok ? resp.json() : null))
-          .then(pred => {
-            if (!pred) return;
-            const t = performance.now();
-            const gated = pred.confidence >= CONF_THRESHOLD ? pred.gesture : "neutral";
-            history.push(gated);
-            if (history.length > WINDOW_SIZE) history.shift();
-
-            const smoothed = majorityVote(history);
-            gestureNameEl.textContent = smoothed;
-            gestureConfEl.textContent = `(${pred.confidence.toFixed(2)})`;
-
-            if (t - lastTrigger >= COOLDOWN_MS && smoothed !== "neutral") {
-              if (smoothed !== candidate) {
-                candidate = smoothed;
-                candidateStart = t;
-              }
-              const elapsed = t - candidateStart;
-              holdProgressEl.style.width = `${Math.min(100, (elapsed / HOLD_MS) * 100)}%`;
-              if (elapsed >= HOLD_MS) {
-                lastTrigger = t;
-                candidate = "neutral";
-                history.length = 0;
-                holdProgressEl.style.width = "0%";
-                triggerControl({ gesture: smoothed });
-              }
-            } else {
-              candidate = "neutral";
-              holdProgressEl.style.width = "0%";
-            }
-          })
+          .then(pred => handlePrediction(pred, performance.now()))
           .catch(() => { /* ignore transient fetch errors */ })
           .finally(() => {
             isPredicting = false;
@@ -202,31 +229,46 @@ async function init() {
     btn.addEventListener("click", () => triggerControl({ action: btn.dataset.action }));
   });
 
-  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
-  video.srcObject = stream;
-  await new Promise(r => (video.onloadedmetadata = r));
-  canvas.width = video.videoWidth;
-  canvas.height = video.videoHeight;
+  const modelPromise = Promise.all([
+    import("/static/classifier.js"),
+    fetch("/static/gesture_model.json").then(r => (r.ok ? r.json() : null)),
+  ])
+    .then(([{ GestureClassifier }, modelData]) => {
+      if (modelData) classifier = new GestureClassifier(modelData);
+    })
+    .catch(() => { /* fallback to /predict */ });
 
-  const vision = await FilesetResolver.forVisionTasks(
+  const streamPromise = navigator.mediaDevices
+    .getUserMedia({ video: { width: 640, height: 480 } })
+    .then(async stream => {
+      video.srcObject = stream;
+      await new Promise(r => (video.onloadedmetadata = r));
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    });
+
+  const visionPromise = FilesetResolver.forVisionTasks(
     "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+  ).then(vision =>
+    HandLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath:
+          "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        delegate: "GPU",
+      },
+      runningMode: "VIDEO",
+      numHands: 1,
+    })
   );
-  handLandmarker = await HandLandmarker.createFromOptions(vision, {
-    baseOptions: {
-      modelAssetPath:
-        "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
-      delegate: "GPU",
-    },
-    runningMode: "VIDEO",
-    numHands: 1,
-  });
 
-  statusMsgEl.textContent = "Ready! Show a gesture to control Spotify.";
+  [, , handLandmarker] = await Promise.all([modelPromise, streamPromise, visionPromise]);
+
+  statusMsgEl.textContent = "";
   refreshNowPlaying();
   setInterval(refreshNowPlaying, 5000);
   requestAnimationFrame(processFrame);
 }
 
 init().catch(err => {
-  statusMsgEl.textContent = `Init error: ${err.message}`;
+  showStatusError(`Init error: ${err.message}`);
 });
