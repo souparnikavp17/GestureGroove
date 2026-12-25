@@ -10,6 +10,7 @@ Provides SpotifyClient with:
 
 import base64
 import hashlib
+import logging
 import json
 from pathlib import Path
 import secrets
@@ -18,6 +19,7 @@ import urllib.parse
 from typing import Any
 
 import requests
+import httpx
 
 SPOTIFY_AUTH_URL = "https://accounts.spotify.com/authorize"
 SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
@@ -33,6 +35,10 @@ SCOPES = " ".join([
 
 class SpotifyError(Exception):
     """Raised for user-facing Spotify API errors (e.g., not logged in, no device)."""
+
+
+class SpotifyUnavailable(SpotifyError):
+    """A temporary upstream failure."""
 
 
 class SpotifyClient:
@@ -159,7 +165,17 @@ class SpotifyClient:
     # ------------------------------------------------------------------
     # HTTP helper
     # ------------------------------------------------------------------
-    def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
+    def _send(self, method, url, **kwargs):
+        if method == "GET":
+            return self._http.request(method, url, **kwargs)
+        # Negotiate HTTP/2 for playback commands. Never replay a skip on timeout.
+        try:
+            with httpx.Client(http2=True) as client:
+                return client.request(method, url, **kwargs)
+        except httpx.RequestError as exc:
+            raise SpotifyUnavailable("Spotify did not confirm the command. Check playback.") from exc
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response | httpx.Response:
         if not self.is_authenticated():
             raise SpotifyError("Not logged in to Spotify.")
 
@@ -170,19 +186,27 @@ class SpotifyClient:
         headers["Authorization"] = f"Bearer {self.access_token}"
         url = f"{SPOTIFY_API_BASE}{path}"
 
-        resp = self._http.request(method, url, headers=headers, timeout=10, **kwargs)
+        resp = self._send(method, url, headers=headers, timeout=10, **kwargs)
         if resp.status_code == 401 and self.refresh_token:
             self._refresh_access_token()
             headers["Authorization"] = f"Bearer {self.access_token}"
-            resp = self._http.request(method, url, headers=headers, timeout=10, **kwargs)
+            resp = self._send(method, url, headers=headers, timeout=10, **kwargs)
 
-        if resp.status_code == 404:
-            raise SpotifyError("No active Spotify device found. Open Spotify and play a track.")
+        if resp.status_code >= 500:
+            logging.getLogger(__name__).warning("Spotify %s %s returned %s", method, path, resp.status_code)
+            raise SpotifyUnavailable(f"Spotify returned HTTP {resp.status_code} for {path}.")
+        if resp.status_code == 429:
+            raise SpotifyError("Spotify rate limit reached. Wait before trying again.")
+        if resp.status_code == 401:
+            raise SpotifyError("Session expired. Reconnect Spotify.")
+        if resp.status_code == 404 and path.startswith("/me/player"):
+            if "NO_ACTIVE_DEVICE" in resp.text or "no active device" in resp.text.lower():
+                raise SpotifyError("Open Spotify on this account and start a track, then retry.")
+            raise SpotifyError("Spotify could not find the playback target. Select a player in Spotify.")
         if resp.status_code == 403:
-            raise SpotifyError(
-                "Spotify rejected this action (requires Premium or device does not support it)."
-            )
-        resp.raise_for_status()
+            raise SpotifyError("Spotify denied access. Check Premium, app access and device restrictions.")
+        if resp.status_code >= 400:
+            raise SpotifyError(f"Spotify rejected the request (HTTP {resp.status_code}).")
         return resp
 
     # ------------------------------------------------------------------
@@ -190,7 +214,10 @@ class SpotifyClient:
     # ------------------------------------------------------------------
     def current_track(self) -> dict[str, Any]:
         """Return simplified info about the currently playing track and device."""
-        resp = self._request("GET", "/me/player")
+        try:
+            resp = self._request("GET", "/me/player")
+        except SpotifyUnavailable:
+            resp = self._request("GET", "/me/player/currently-playing")
         if resp.status_code == 204 or not resp.text:
             state = {"is_playing": False, "device": None, "track": None}
             self.last_track_state = state
@@ -203,11 +230,13 @@ class SpotifyClient:
         state = {
             "is_playing": bool(data.get("is_playing", False)),
             "device": {
+                "id": device.get("id"),
+                "is_restricted": device.get("is_restricted", False),
                 "name": device.get("name"),
                 "type": device.get("type"),
                 "volume_percent": device.get("volume_percent"),
                 "supports_volume": device.get("supports_volume", True),
-            },
+            } if device else None,
             "track": {
                 "id": item.get("id"),
                 "uri": item.get("uri"),
@@ -224,15 +253,51 @@ class SpotifyClient:
     def play_pause(self) -> str:
         """Toggle between play and pause."""
         state = self.current_track()
-        if not state.get("device"):
-            raise SpotifyError("No active Spotify device found.")
-        if state["is_playing"]:
-            self._request("PUT", "/me/player/pause")
-            state["is_playing"] = False
-            return "paused"
-        self._request("PUT", "/me/player/play")
-        state["is_playing"] = True
-        return "playing"
+        device = state["device"]
+        if not device or not device.get("id"):
+            devices = self._request("GET", "/me/player/devices").json().get("devices", [])
+            available = [d for d in devices if d.get("id") and not d.get("is_restricted")]
+            active = next((d for d in available if d.get("is_active")), None)
+            if active:
+                device = active
+            elif not device and len(available) == 1:
+                device = available[0]
+            elif not device:
+                raise SpotifyError("Select a player and start a track in Spotify on the same account.")
+        if device.get("is_restricted"):
+            raise SpotifyError("Choose a controllable device in Spotify.")
+        params = {"device_id": device["id"]} if device.get("id") else {}
+        playing = state["is_playing"]
+        path = "/me/player/pause" if playing else "/me/player/play"
+        try:
+            self._request("PUT", path, params=params)
+        except SpotifyUnavailable:
+            # A gateway error can arrive after the action already succeeded.
+            time.sleep(0.5)
+            latest = self.current_track()
+            current_id = (latest["device"] or {}).get("id")
+            if current_id and current_id != device.get("id"):
+                raise SpotifyError("Spotify changed devices. Try the control again.")
+            if latest["is_playing"] != playing and (latest["device"] or latest["track"]):
+                return "paused" if playing else "playing"
+            if not current_id:
+                raise SpotifyError("Select your player in Spotify and start a track, then retry.")
+            # Let Spotify resolve the active player instead of repeating a failed device URL.
+            try:
+                self._request("PUT", path)
+            except SpotifyUnavailable:
+                time.sleep(1)
+                final = self.current_track()
+                if (final["device"] or {}).get("id") != current_id:
+                    raise SpotifyError("Select your player again in Spotify.")
+                if final["is_playing"] == playing:
+                    if playing:
+                        raise
+                    # Resume on the same device via Spotify Connect's transfer endpoint.
+                    self._request("PUT", "/me/player", json={"device_ids": [current_id], "play": True})
+        if self.last_track_state:
+            self.last_track_state["is_playing"] = not playing
+        return "paused" if playing else "playing"
 
     def next(self) -> str:
         """Skip to the next track."""

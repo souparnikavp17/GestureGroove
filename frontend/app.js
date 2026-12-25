@@ -84,7 +84,13 @@ function showStatusError(msg) {
   }, 4000);
 }
 
+let busy = false;
+let held = null;
+let failedPose = null;
 async function triggerControl(payload) {
+  if (busy) return showStatusError("Waiting for Spotify. Try again shortly.");
+  busy = true;
+  let completed = false;
   try {
     const resp = await fetch("/control", {
       method: "POST",
@@ -96,6 +102,7 @@ async function triggerControl(payload) {
       showStatusError(data.detail || "Spotify error");
       return;
     }
+    completed = true;
     statusMsgEl.textContent = "";
     if (data.current_track) {
       updateNowPlayingUI({ authenticated: true, ...data.current_track });
@@ -104,15 +111,33 @@ async function triggerControl(payload) {
     }
   } catch (err) {
     showStatusError("Backend connection error");
+  } finally {
+    busy = false;
+    if (!completed && payload.gesture) {
+      held = null;
+      candidate = "neutral";
+      history.length = 0;
+      failedPose = payload.gesture;
+      lastTrigger = performance.now();
+    }
   }
 }
 
 function updateNowPlayingUI(data) {
   if (!data.authenticated) {
     loginBtn.textContent = "Connect Spotify";
+    trackTitleEl.textContent = "Spotify disconnected";
+    trackArtistEl.textContent = "Connect Spotify to control playback";
+    albumArtEl.classList.add("hidden");
     return;
   }
   loginBtn.textContent = "Spotify Connected";
+  if (data.error) {
+    trackTitleEl.textContent = "Playback status unavailable";
+    trackArtistEl.textContent = data.error;
+    albumArtEl.classList.add("hidden");
+    return;
+  }
   if (data.track) {
     trackTitleEl.textContent = data.track.name || "Unknown";
     trackArtistEl.textContent = data.track.artists || "";
@@ -122,7 +147,7 @@ function updateNowPlayingUI(data) {
     }
   } else {
     trackTitleEl.textContent = "No active track";
-    trackArtistEl.textContent = data.error || "Play a song in Spotify";
+    trackArtistEl.textContent = "Open Spotify on the same account and start a track";
     albumArtEl.classList.add("hidden");
   }
 }
@@ -135,8 +160,9 @@ async function refreshNowPlaying() {
 }
 
 function handlePrediction(pred, t) {
-  if (!pred) return;
+  if (!pred || missedFrames > 4) return;
   const gated = pred.confidence >= CONF_THRESHOLD ? pred.gesture : "neutral";
+  if (gated !== failedPose) failedPose = null;
   history.push(gated);
   if (history.length > WINDOW_SIZE) history.shift();
 
@@ -144,7 +170,8 @@ function handlePrediction(pred, t) {
   gestureNameEl.textContent = smoothed;
   gestureConfEl.textContent = `(${pred.confidence.toFixed(2)})`;
 
-  if (t - lastTrigger >= COOLDOWN_MS && smoothed !== "neutral") {
+  if (smoothed !== held) held = null;
+  if (!busy && !held && !failedPose && t - lastTrigger >= COOLDOWN_MS && smoothed !== "neutral") {
     if (smoothed !== candidate) {
       candidate = smoothed;
       candidateStart = t;
@@ -156,6 +183,7 @@ function handlePrediction(pred, t) {
       candidate = "neutral";
       history.length = 0;
       holdProgressEl.style.width = "0%";
+      held = smoothed;
       triggerControl({ gesture: smoothed });
     }
   } else {
@@ -180,10 +208,11 @@ function processFrame() {
     if (lms) {
       missedFrames = 0;
       // Mirrored display: moving hand left on screen increases raw x
-      wristXs.push(lms[0].x);
-      if (wristXs.length > 15) wristXs.shift();
+      if (busy) wristXs.length = 0;
+      else wristXs.push(lms[0].x);
+      if (!busy && wristXs.length > 15) wristXs.shift();
 
-      if (wristXs.length >= 3 && (now - lastTrigger >= COOLDOWN_MS)) {
+      if (!busy && wristXs.length >= 3 && (now - lastTrigger >= COOLDOWN_MS)) {
         const minX = Math.min(...wristXs);
         if (wristXs[wristXs.length - 1] - minX >= 0.10) {
           wristXs.length = 0;
@@ -206,18 +235,19 @@ function processFrame() {
         fetch("/predict", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(5000),
           body: JSON.stringify({ landmarks: coords, handedness }),
         })
-          .then(resp => (resp.ok ? resp.json() : null))
+          .then(resp => resp.ok ? resp.json() : Promise.reject())
           .then(pred => handlePrediction(pred, performance.now()))
-          .catch(() => { /* ignore transient fetch errors */ })
+          .catch(() => { gestureNameEl.textContent = "Prediction unavailable — retrying"; history.length = 0; candidate = "neutral"; })
           .finally(() => {
             isPredicting = false;
           });
       }
     } else {
       missedFrames += 1;
-      if (missedFrames > 4) wristXs.length = 0;
+      if (missedFrames > 4) { wristXs.length = 0; failedPose = null; held = null; history.length = 0; candidate = "neutral"; }
       holdProgressEl.style.width = "0%";
     }
   }
@@ -229,6 +259,8 @@ async function init() {
     btn.addEventListener("click", () => triggerControl({ action: btn.dataset.action }));
   });
 
+  refreshNowPlaying();
+  setInterval(refreshNowPlaying, 5000);
   const modelPromise = Promise.all([
     import("/static/classifier.js"),
     fetch("/static/gesture_model.json").then(r => (r.ok ? r.json() : null)),
@@ -242,30 +274,30 @@ async function init() {
     .getUserMedia({ video: { width: 640, height: 480 } })
     .then(async stream => {
       video.srcObject = stream;
-      await new Promise(r => (video.onloadedmetadata = r));
+      await video.play();
       canvas.width = video.videoWidth;
       canvas.height = video.videoHeight;
     });
 
   const visionPromise = FilesetResolver.forVisionTasks(
     "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
-  ).then(vision =>
-    HandLandmarker.createFromOptions(vision, {
+  ).then(vision => {
+    const createTracker = delegate => HandLandmarker.createFromOptions(vision, {
       baseOptions: {
         modelAssetPath:
           "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
-        delegate: "GPU",
+        delegate,
       },
       runningMode: "VIDEO",
       numHands: 1,
-    })
-  );
+    });
+    return createTracker("GPU").catch(() => createTracker("CPU"));
+  });
 
   [, , handLandmarker] = await Promise.all([modelPromise, streamPromise, visionPromise]);
 
   statusMsgEl.textContent = "";
-  refreshNowPlaying();
-  setInterval(refreshNowPlaying, 5000);
+
   requestAnimationFrame(processFrame);
 }
 

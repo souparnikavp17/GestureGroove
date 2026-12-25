@@ -21,13 +21,14 @@ from fastapi import Request
 from threading import Lock
 import secrets
 import time
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, JSONResponse
+from requests import RequestException
 from fastapi.staticfiles import StaticFiles
 import joblib
 from pydantic import BaseModel, Field
 
 from backend.landmarks import NUM_LANDMARKS, normalize_landmarks
-from backend.spotify_client import SpotifyClient, SpotifyError
+from backend.spotify_client import SpotifyClient, SpotifyError, SpotifyUnavailable
 
 load_dotenv()
 
@@ -97,6 +98,11 @@ def session_client(request: Request):
     return new_client()
 
 
+@app.exception_handler(RequestException)
+async def spotify_network_error(request: Request, exc: RequestException):
+    return JSONResponse(status_code=502, content={"detail": "Spotify did not respond correctly. Try again shortly."})
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -151,9 +157,10 @@ def control(request: Request, req: ControlRequest) -> dict[str, Any]:
     try:
         status = fn()
         return {"status": status, "current_track": spotify.last_track_state}
+    except SpotifyUnavailable as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except SpotifyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
 
 @app.get("/auth/login")
 def auth_login() -> RedirectResponse:

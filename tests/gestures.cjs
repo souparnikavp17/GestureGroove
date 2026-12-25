@@ -7,6 +7,7 @@ let now = 1000, pose = 'neutral', x = 0, fail = false;
 const sent = [];
 const video = {readyState: 2, style:{}, getContext: () => new Proxy({}, {get: () => () => {}})};
 const env = {
+  setTimeout: () => 1, clearTimeout: () => {},
   document: {getElementById: () => video},
   requestAnimationFrame() {}, performance: {now: () => now}, AbortSignal,
   tracker: {detectForVideo: () => ({landmarks:[Array(21).fill({x,y:0,z:0})]})},
